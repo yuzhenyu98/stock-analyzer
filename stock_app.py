@@ -1,6 +1,6 @@
 """
-A股个股深度分析仪表盘（稳定版 v3）
-数据来源：akshare（东方财富）
+A股个股深度分析仪表盘（稳定版 v4）
+绕过实时接口，直接从历史数据提取信息
 """
 
 import streamlit as st
@@ -10,41 +10,38 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import datetime
-import time
 import ssl
-import urllib.request
 
-# 解决部分网络环境的 SSL 问题
 ssl._create_default_https_context = ssl._create_unverified_context
 
 st.set_page_config(page_title="A股深度分析", layout="wide")
 st.title("📊 A股个股深度分析仪表盘")
 
-# ---------- 数据获取函数（简化稳定版）----------
+# ---------- 数据获取函数 ----------
 @st.cache_data(ttl=3600)
-def get_stock_info_simple(symbol: str):
-    """获取股票基本信息 - 直接从行情数据提取"""
-    if symbol.startswith("6"):
-        code = f"{symbol}.SH"
-    else:
-        code = f"{symbol}.SZ"
-    
+def get_stock_name(symbol: str):
+    """从历史数据获取股票名称"""
     try:
-        # 直接获取实时行情，更稳定
-        df = ak.stock_zh_a_spot_em()
-        row = df[df["代码"] == symbol]
-        if row.empty:
-            return None, code
-        name = row.iloc[0]["名称"]
-        return {"股票简称": name}, code
+        # 只取最近一条日线数据来获取名称
+        end_date = datetime.date.today().strftime("%Y%m%d")
+        start_date = (datetime.date.today() - datetime.timedelta(days=10)).strftime("%Y%m%d")
+        df = ak.stock_zh_a_hist(symbol=symbol, period="daily",
+                                start_date=start_date, end_date=end_date, adjust="qfq")
+        if df is not None and not df.empty and "股票名称" in df.columns:
+            return df["股票名称"].iloc[-1]
+        # 如果历史数据没有名称，尝试从 stock_info 获取
+        info = ak.stock_individual_info_em(symbol=symbol)
+        if info is not None and not info.empty:
+            info_dict = dict(zip(info["item"], info["value"]))
+            return info_dict.get("股票简称", symbol)
     except:
-        return None, code
+        pass
+    return None
 
 @st.cache_data(ttl=3600)
 def get_financial_data(symbol: str):
-    """获取财务数据 - 使用东方财富接口"""
+    """获取财务数据"""
     try:
-        # 获取资产负债表、利润表、现金流量表
         df = ak.stock_financial_abstract_ths(symbol=symbol, indicator="按年度")
         if df is None or df.empty:
             return None
@@ -55,11 +52,10 @@ def get_financial_data(symbol: str):
         return None
 
 @st.cache_data(ttl=1800)
-def get_hist_data_v2(symbol: str, period: str = "monthly"):
-    """获取历史行情 - 简化版"""
+def get_hist_data(symbol: str, period: str = "monthly"):
+    """获取历史行情"""
     start_date = "20150101"
     end_date = datetime.date.today().strftime("%Y%m%d")
-    
     try:
         df = ak.stock_zh_a_hist(symbol=symbol, period=period,
                                 start_date=start_date, end_date=end_date, adjust="qfq")
@@ -81,28 +77,30 @@ if not code_input.isdigit() or len(code_input) != 6:
 
 st.sidebar.info("⏳ 正在获取数据...")
 
-# 获取基本信息
-info, full_code = get_stock_info_simple(code_input)
-if info is None:
-    st.error("❌ 未找到该股票，请检查代码是否正确（如 600519）")
-    st.stop()
-
-stock_name = info.get("股票简称", code_input)
-st.sidebar.success(f"当前分析：{stock_name} ({code_input})")
-
-# 获取财务数据
-fin_df = get_financial_data(code_input)
+# 获取股票名称
+stock_name = get_stock_name(code_input)
 
 # 获取行情数据
-daily_df = get_hist_data_v2(code_input, "daily")
-monthly_df = get_hist_data_v2(code_input, "monthly")
+daily_df = get_hist_data(code_input, "daily")
+monthly_df = get_hist_data(code_input, "monthly")
 
-# ========== 如果没有财务数据，至少显示行情 ==========
-if fin_df is None and daily_df is None:
-    st.error("❌ 数据获取失败，请稍后重试。可能是数据源暂时不可用。")
+# 如果连行情数据都获取不到，才报错
+if daily_df is None and monthly_df is None:
+    st.error("❌ 未找到该股票或数据源暂时不可用。请确认代码正确，或过几分钟再试。")
+    st.info("💡 测试用代码：600519（贵州茅台）、000858（五粮液）、300750（宁德时代）")
     st.stop()
 
+# 如果行情有数据但名称获取失败，用代码代替
+if stock_name is None:
+    stock_name = code_input
+
+st.sidebar.success(f"当前分析：{stock_name} ({code_input})")
+
+# 获取财务数据（不阻塞）
+fin_df = get_financial_data(code_input)
+
 # ---------- 处理财务指标 ----------
+fin_summary = None
 if fin_df is not None:
     indicator_map = {
         "净资产收益率(ROE)": "ROE(%)",
@@ -112,7 +110,6 @@ if fin_df is not None:
         "归属母公司净利润同比增长率": "净利润增速(%)",
         "经营活动现金流量净额/营业收入": "经营现金流/营收",
     }
-    
     fin_data = {}
     for cn_name, key in indicator_map.items():
         if cn_name in fin_df.columns:
@@ -120,11 +117,8 @@ if fin_df is not None:
             fin_data[key] = vals
         else:
             fin_data[key] = pd.Series(dtype=float)
-    
     fin_summary = pd.DataFrame(fin_data)
     fin_summary.index.name = "年份"
-else:
-    fin_summary = None
 
 # ---------- 估值分位 ----------
 pe_info = None
@@ -146,10 +140,16 @@ if monthly_df is not None and not monthly_df.empty:
         percentile = (valid < current).sum() / len(valid) * 100
         return current, percentile
 
-    if pe_col and pe_col in monthly_df.columns:
-        pe_info = compute_percentile(monthly_df[pe_col])
-    if pb_col and pb_col in monthly_df.columns:
-        pb_info = compute_percentile(monthly_df[pb_col])
+    if pe_col:
+        try:
+            pe_info = compute_percentile(monthly_df[pe_col])
+        except:
+            pass
+    if pb_col:
+        try:
+            pb_info = compute_percentile(monthly_df[pb_col])
+        except:
+            pass
 
 # 现金流
 latest_ocf = None
@@ -166,7 +166,7 @@ tab1, tab2, tab3 = st.tabs(["📈 长期业绩", "💰 估值与质量", "📊 �
 with tab1:
     if fin_summary is not None:
         st.subheader("核心财务指标趋势")
-        cols_to_plot = [c for c in ["ROE(%)", "毛利率(%)", "净利率(%)", "营收增速(%)", "净利润增速(%)"] 
+        cols_to_plot = [c for c in ["ROE(%)", "毛利率(%)", "净利率(%)", "营收增速(%)", "净利润增速(%)"]
                        if c in fin_summary.columns]
         if cols_to_plot:
             fig = make_subplots(rows=len(cols_to_plot), cols=1, shared_xaxes=True,
@@ -196,14 +196,14 @@ with tab2:
         st.subheader("估值温度计")
         if pe_info:
             pe_val, pe_pct = pe_info
-            st.metric("当前市盈率", f"{pe_val:.2f}", f"{pe_pct:.0f}%分位")
+            st.metric("当前市盈率", f"{pe_val:.2f}", f"历史分位 {pe_pct:.0f}%")
             st.progress(min(pe_pct / 100, 1.0))
-            st.caption("分位越低，估值越低")
+            st.caption("分位越低，估值越低于历史水平")
         else:
             st.write("暂无PE数据")
         if pb_info:
             pb_val, pb_pct = pb_info
-            st.metric("当前市净率", f"{pb_val:.2f}", f"{pb_pct:.0f}%分位")
+            st.metric("当前市净率", f"{pb_val:.2f}", f"历史分位 {pb_pct:.0f}%")
             st.progress(min(pb_pct / 100, 1.0))
     with col2:
         st.subheader("盈利质量")
